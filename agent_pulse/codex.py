@@ -34,7 +34,7 @@ class Index:
     def __init__(self):
         self.cache = {}
 
-    def scan(self, children=False):
+    def scan(self, children=False, *, thread_id=None):
         home = root("CODEX_HOME", "~/.codex")
         db = latest(home, "state")
         if not db:
@@ -55,7 +55,11 @@ class Index:
                 for name in ["agent_role", "agent_nickname", "attached_thread_parent_id"]:
                     if name in cols:
                         sql += f" AND COALESCE({name},'')=''"
-            for row in conn.execute(sql):
+            params = ()
+            if thread_id is not None:
+                sql += " AND id=?"
+                params = (thread_id,)
+            for row in conn.execute(sql, params):
                 row = dict(row)
                 sid = row["id"]
                 child = bool("subagent" in (row.get("source") or "") or row.get("agent_role")
@@ -102,16 +106,22 @@ def visible(item, timestamp):
     return result
 
 
-def log_messages(path, limit):
+def log_messages(path, limit, turn_id=None):
     # Expand the tail only if the last page contains too few visible messages.
     size = 512 * 1024
     while True:
         result = deque(maxlen=limit)
         legacy = deque(maxlen=limit)
+        found_start = False
         for obj in tail(path, size):
             if obj.get("type") != "event_msg":
                 continue
             p = obj.get("payload") or {}
+            if turn_id is not None:
+                if p.get("turn_id") != turn_id:
+                    continue
+                if p.get("type") == "task_started":
+                    found_start = True
             if p.get("type") == "item_completed":
                 msg = visible(p.get("item") or {}, p.get("completed_at_ms") or obj.get("timestamp"))
                 if msg:
@@ -119,21 +129,26 @@ def log_messages(path, limit):
             elif p.get("type") in ("user_message", "agent_message") and p.get("message"):
                 role = "user" if p["type"] == "user_message" else "assistant"
                 legacy.append(message(role, p["message"], obj.get("timestamp")))
-        if len(result) >= limit or size >= path.stat().st_size:
+        if found_start or len(result) >= limit or size >= path.stat().st_size:
             return list(result or legacy)
         size *= 4
 
 
-def read(s, limit):
+def read(s, limit, *, turn_id=None):
     if s.path and s.path.is_file():
-        rows = log_messages(s.path, limit)
+        rows = log_messages(s.path, limit, turn_id)
         if rows:
             return rows
     history = latest(root("CODEX_HOME", "~/.codex"), "thread_history")
     if not history:
         return []
     with database(history) as db:
-        rows = db.execute("""SELECT item_json,created_at_ms FROM thread_items
+        query = """SELECT item_json,created_at_ms FROM thread_items
             WHERE thread_id=? AND item_type IN ('userMessage','agentMessage')
-            ORDER BY rollout_ordinal DESC LIMIT ?""", (s.id, limit))
+            """
+        params = [s.id]
+        if turn_id is not None:
+            query += " AND turn_id=?"
+            params.append(turn_id)
+        rows = db.execute(query + " ORDER BY rollout_ordinal DESC LIMIT ?", (*params, limit))
         return [m for text, ts in reversed(rows.fetchall()) if (m := visible(json.loads(text), ts))]

@@ -97,7 +97,7 @@ def probe(rows):
         sock.connect(str(endpoint))
         c = Connection(sock)
         try:
-            if not c.rpc("initialize", {"clientInfo": {"name": "agpulse", "version": "0.1.0"}}):
+            if not c.rpc("initialize", {"clientInfo": {"name": "agpulse", "version": "0.2.0"}}):
                 raise ConnectionError
             c.send(b'{"method":"initialized"}')
             params = {}

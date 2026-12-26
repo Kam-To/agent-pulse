@@ -1,6 +1,6 @@
 # Agent Pulse
 
-本机只读会话观测 CLI。支持 Codex、Antigravity CLI（agy）、DeepSeek Harness（dsh）。不依赖模型、云端或常驻进程。不会启动 Agent、发送消息、修改会话或安装 Hook。
+本机 Agent 会话观测与续聊 CLI，支持 Codex、Antigravity CLI（agy）和 DeepSeek Harness（dsh）。list、read、watch 只读。只有显式执行 send 才会调用本机客户端向已有会话投递消息。
 
 ## 使用
 
@@ -25,6 +25,23 @@ agpulse watch --once --json
 - `watch` 每 3 秒取样，默认先建立基线，之后才输出变化。Ctrl+C 停止。`--initial` 先输出快照，`--once` 输出一次快照后退出。`--json` 输出每行一个 JSON 对象，无额外日志。警告输出到 stderr。重启不补发离线期间的历史事件。
 - 三个命令都支持 `--agent codex|agy|dsh`、`--json`、`--include-children` 和 `--files-only`。时间在 JSON 中是 UTC ISO 8601，终端列表和监控显示本地时间。输出含本机路径、标题或预览，阅读正文时可能含敏感信息，请勿直接转发。默认不导出工具调用、系统指令或模型思考字段。
 
+## 向原会话发消息
+
+先用 `agpulse list` 找到目标。下面的 ID 仅为示例，请换成实际会话 ID。支持完整 ID 或唯一前缀（去掉固定的 `session-`、`cmhub-` 后至少 6 位），建议使用客户端名和完整 ID。
+
+```bash
+agpulse send codex:01234567 "继续复测" --dry-run
+agpulse send codex:01234567 "继续复测" --json
+agpulse send agy:89abcdef "汇总刚才的结论"
+printf '%s' '继续上一轮测试' | agpulse send dsh:session-12345678 - --timeout 180
+```
+
+- 只向已发现、工作区存在且处于空闲或终止状态的主会话发送。拒绝执行中、待审批、待输入、状态未知的目标。不会退回最近会话或自动创建新会话。状态来自发送前快照，避免并发向同一 ID 发送。
+- `--dry-run` 仅核对本地目标和状态。实际发送会在原工作区使用该客户端自身的配置、工具权限与模型，可能产生费用或执行操作。请只发送可信指令。Codex 和 agy 的 CLI 参数可能包含消息文本。
+- Codex 通过 `codex queue --resume` 入队，再核对原线程新轮次内的用户文本和最终答复。agy 通过 `--conversation` 恢复，核对 JSON 中的 conversation_id。dsh 通过 `headless --session-id` 恢复，核对 sessionId、turn_end 和 final。agy 与 dsh 的非交互进程不保证同步刷新已有客户端窗口。
+- 默认等待 120 秒，可用 `--timeout` 指定 1 到 86400 秒。`--json` 输出回执，包含目标 key、状态以及可用的 reply、queue_id 或 turn_id。仅 `completed` 和 `dry_run` 返回退出码 0。completed 仅代表本轮已回复。
+- `queued` 表示确认入队但尚未核实完成。`unknown` 表示超时或无法验证回执。等待结束后客户端仍可能继续工作。请先用 `agpulse read` 或 `agpulse watch --session` 核实，避免重复发送。程序不自动重试。客户端失败或中断时可能返回 `failed` 或 `interrupted`。
+
 ## 事件语义
 
 `watch --json` 每行包含 `event`、观测时间 `timestamp` 及会话元数据（`key`、`agent`、`id`、`title`、`cwd`、`updated_at`、`state`、`turn_id`、`child`）。没有消息正文数组。标题可能由首条消息或预览生成。
@@ -47,7 +64,7 @@ agpulse watch --once --json
 | agy | `ANTIGRAVITY_HOME` 或 `~/.gemini/antigravity-cli` 的 conversation_summaries.db 及 brain 下的 transcript.jsonl。只有索引的会话保留元数据。空闲状态来自索引，轮次标记使用最后输入时间或步骤。 |
 | dsh | `DSH_HOME` 或 `~/.dsh` 下 sessions/项目/会话 中最新版本的 session[.vN].jsonl[.zstd]。按文件签名缓存状态，变化时重新解析相应文件。实测 v4。 |
 
-只读本机数据，缓存留在当前进程。Codex 与 dsh 未结束且超过 30 分钟无更新的文件状态降级为未知。各客户端的内部存储格式可能随版本变化。默认只查上述目录。未启用任何自动化。
+观测命令只读本机数据，缓存留在当前进程。Codex 与 dsh 未结束且超过 30 分钟无更新的文件状态降级为未知。各客户端的内部存储格式可能随版本变化。默认只查上述目录。未启用任何自动化。
 
 ## 测试
 

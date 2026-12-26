@@ -8,7 +8,7 @@ import unicodedata
 from datetime import datetime
 from pathlib import Path
 
-from . import agy, codex, dsh, live
+from . import agy, codex, dsh, live, send
 from .common import clean, iso, warn
 
 AGENTS = {"codex": codex, "agy": agy, "dsh": dsh}
@@ -24,7 +24,7 @@ def positive(v):
 
 
 def parser():
-    p = argparse.ArgumentParser(prog="agpulse", description="Agent Pulse · 只读观测本地 Agent 会话")
+    p = argparse.ArgumentParser(prog="agpulse", description="Agent Pulse · 观测本地 Agent 会话，向原会话发送消息")
     subs = p.add_subparsers(dest="cmd", required=True)
     for cmd, help_text in [("list", "列出本地会话"), ("read", "读取最近的可见对话"), ("watch", "持续输出会话变化")]:
         q = subs.add_parser(cmd, help=help_text, description=help_text)
@@ -44,6 +44,14 @@ def parser():
         else:
             q.add_argument("--limit", "-n", type=positive, default=10 if cmd == "read" else None,
                            help="最近 N 条，list 默认全部，read 默认 10 条")
+    q = subs.add_parser("send", help="向空闲主会话发送一次消息并等待本轮结果")
+    q.add_argument("session", help="完整 ID 或唯一前缀，建议带客户端名")
+    q.add_argument("message", help="消息内容，传 - 从 stdin 读取")
+    q.add_argument("--agent", "-a", choices=AGENTS)
+    q.add_argument("--json", action="store_true")
+    q.add_argument("--dry-run", action="store_true", help="只核对目标与状态，不发送")
+    q.add_argument("--timeout", type=positive, default=120, help="等待秒数，默认 120")
+    q.set_defaults(files_only=False, include_children=False)
     return p
 
 
@@ -186,6 +194,27 @@ def main(argv=None):
             if not math.isfinite(args.interval) or not 0.2 <= args.interval <= 86400:
                 p.error("--interval 范围为 0.2 到 86400 秒")
             return watch(catalog, args)
+        if args.cmd == "send":
+            if args.timeout > 86400:
+                p.error("--timeout 不能超过 86400")
+            prompt = sys.stdin.read() if args.message == "-" else args.message
+            rows = catalog.scan()
+            if catalog.error:
+                raise ValueError("会话列表不完整，请明确指定可用的 --agent")
+            target = resolve(rows, spec)
+            raw_id = spec.split(":", 1)[-1]
+            if raw_id != target.id and len(raw_id.removeprefix("session-").removeprefix("cmhub-")) < 6:
+                raise ValueError("请使用完整 ID 或至少 6 位的唯一前缀（不含 session- 或 cmhub-）")
+            result = send.deliver(target, prompt, args.timeout, args.dry_run)
+            if args.json:
+                emit(result)
+            else:
+                print(target.key, result["status"], clean(target.cwd))
+                if result.get("queue_id"):
+                    print("queue", result["queue_id"])
+                for line in (result.get("reply") or result.get("detail") or "").splitlines():
+                    print(clean(line, strip=False))
+            return 0 if result["status"] in ("completed", "dry_run") else 1
         rows = catalog.scan()
         if args.cmd == "list":
             if args.json:
@@ -211,5 +240,8 @@ def main(argv=None):
     except BrokenPipeError:
         return 0
     except (ValueError, OSError, sqlite3.Error, RuntimeError, EOFError) as exc:
-        warn(exc)
+        if args.cmd == "send" and args.json:
+            emit({"status": "error", "detail": str(exc)})
+        else:
+            warn(exc)
         return 1
