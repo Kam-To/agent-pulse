@@ -60,7 +60,7 @@ agpulse --help
 | --- | --- | --- | --- |
 | Discover, read and watch local sessions | Yes | Yes | Yes |
 | Create a session | `codex exec` | Print mode | Headless mode |
-| Send to an existing session | Queue and request resume | Conversation ID | Session ID |
+| Send to an existing session | Window, app-server or queue | Conversation ID | Session ID |
 | Resume unfinished work | `codex exec resume` | Conversation ID | Session ID |
 | Stop a task launched by Pulse | Yes | Yes | Yes |
 | Stop work launched elsewhere | If the local app server controls the turn | Unsupported | Unsupported |
@@ -106,7 +106,7 @@ agpulse resume agy:89abcdef
 printf '%s' 'Continue the last test' | agpulse resume dsh:session-12345678 - --timeout 180
 ```
 
-- **Send** adds a specific instruction to an existing session. For Codex, Pulse checks the queued message against a new turn and its final answer.
+- **Send** adds a specific instruction to an existing session. For Codex, Pulse checks the input against a new turn and its final answer.
 - **Resume** starts a new turn in the original workspace. Without a message, it asks the agent to continue unfinished work within the existing authorization and report back if it needs input or has finished. The default prompt and CLI help are currently in Chinese. Pass your own prompt to choose the language.
 - **Target selection** requires an existing workspace and an idle or ended main session. Pulse rejects busy, waiting, unknown or ambiguous targets. Use a full ID or at least six unique prefix characters after any `session-` or `cmhub-` prefix. Avoid concurrent sends to the same session.
 
@@ -123,6 +123,22 @@ agpulse stop dsh:session-12345678 --json
 Pulse interrupts the managed CLI process or requests an interrupt for a specific Codex thread and turn. It preserves session history. Stopping a turn cannot undo changes or guarantee that independent background tools have stopped. Pulse never guesses a target from a process name or directory.
 
 ## Automation
+
+### Route a message and check it later
+
+```bash
+agpulse send codex:01234567 "Rerun the check" --dry-run --json
+agpulse send codex:01234567 "Rerun the check" --message-id check-42 --json
+agpulse receipt check-42 --json
+```
+
+The session's `state` describes work. The `delivery` object in list, read and watch describes reachability. `availability` is `blocked`, `live` (a direct route was observed), `unconfirmed` (only a queue attempt is available) or `resumable` (agy/dsh CLI). `originator` records the creator. On macOS, `host: desktop` can also come from a bundled Codex process holding the thread's writer file. Only a positive IPC response identifies a specific `window_owner`. Desktop IPC is version dependent. List and shared snapshots probe up to 40 recent Codex sessions for windows. Use standalone `read` for older targets. `--files-only` skips live probes.
+
+Codex `send --route auto` prefers the owning GUI window, then a loaded idle app-server thread, then `codex queue --resume`. Pin `--route gui`, `--route app-server` or `--route queue` to require one path. A direct route must still match before sending. Pulse never resends through a different route after an uncertain handoff. Queue acceptance does not guarantee execution or a visible window refresh.
+
+Use a unique, non-sensitive `--message-id` for each logical **send** (1–128 letters, digits or `._:-`, starting with a letter or digit). Without one, each invocation gets a new UUID. Reusing the same ID, target and exact input returns the stored status with `duplicate: true`. Changing the input or target under that ID fails. This applies across processes sharing the same `AGPULSE_HOME`. It does not deduplicate `resume` or `create`.
+
+The private `deliveries.sqlite3` in `~/.agpulse` stores IDs, input hashes and delivery metadata. Receipts omit prompts and replies. For pending Codex sends, `receipt` checks new rollout events on demand. Direct sends use the acknowledged turn or client ID. Queue recovery uses a unique matching input after the recorded offset, so concurrent identical messages can be ambiguous. Inspect `read` if unsure. No daemon is required. Records remain until removed.
 
 ### Share a watcher
 
@@ -141,7 +157,7 @@ The daemon sets the polling interval for subscribers and serves the default main
 <details>
 <summary>Watch events and delivery receipts</summary>
 
-`agpulse watch --json` emits one JSON object per line. Each carries `event`, observation time `timestamp`, and session fields `key`, `agent`, `id`, `title`, `cwd`, `updated_at`, `state`, `turn_id` and `child`. JSON timestamps use UTC. Terminal times use local time. Warnings go to stderr.
+`agpulse watch --json` emits one JSON object per line. Each carries `event`, observation time `timestamp`, and session fields `key`, `agent`, `id`, `title`, `cwd`, `updated_at`, `state`, `turn_id` `child` and `delivery`. JSON timestamps use UTC. Terminal times use local time. Warnings go to stderr.
 
 | Event | Meaning |
 | --- | --- |
@@ -158,6 +174,8 @@ For `create`, `send` and `resume`, the default timeout is 120 seconds. Set `--ti
 | Status | What to do |
 | --- | --- |
 | `dry_run`, `completed` | Review the preview or the completed turn. |
+| `started` | A new turn was observed or acknowledged. Check its final state with `receipt`. |
+| `refused` | The selected route disappeared before sending. Recheck the target. |
 | `queued`, `unknown` | Check `read` or `watch` before retrying. A queued prompt may still run, even after a later resume. Pulse never retries automatically. |
 | `failed`, `interrupted`, `error` | Check the client and the session before continuing. |
 | `stopped`, `interrupt_requested` | For `stopped`, the managed process exited or the turn stopped. For `interrupt_requested`, verify the final state with `watch`. |

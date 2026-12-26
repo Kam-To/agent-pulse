@@ -109,6 +109,25 @@ class Session:
     path: Path | None = None
     revision: tuple = field(default_factory=tuple)
     child: bool = False
+    originator: str = ""
+    window: str | None = None
+    desktop_writer: bool = False
+    desktop_probe: str = "unchecked"
+    server: str = "unchecked"
+
+    def delivery(self):
+        # A queue can accept a message even if no running client will consume it.
+        blocked = (self.child or self.state not in {"idle", "completed", "failed", "interrupted"}
+                   or not self.cwd or not Path(self.cwd).is_absolute() or not Path(self.cwd).is_dir())
+        if self.agent != "codex":
+            return dict(route=None if blocked else "cli", availability="blocked" if blocked else "resumable")
+        route = "gui" if self.window else "app-server" if self.server == "idle" else "queue"
+        return dict(route=None if blocked else route,
+                    availability="blocked" if blocked else "live" if route != "queue" else "unconfirmed",
+                    originator=self.originator or None, desktop_probe=self.desktop_probe,
+                    window_owner=self.window, app_server=self.server,
+                    host="desktop" if self.window or self.desktop_writer else
+                    "app-server" if self.server not in ("unchecked", "unavailable", "not_loaded") else None)
 
     @property
     def key(self):
@@ -117,4 +136,4 @@ class Session:
     def public(self):
         return dict(agent=self.agent, id=self.id, key=self.key, title=clean(self.title)[:160],
                     cwd=self.cwd, updated_at=iso(self.updated), state=self.state,
-                    turn_id=self.turn or None, child=self.child)
+                    turn_id=self.turn or None, child=self.child, delivery=self.delivery())

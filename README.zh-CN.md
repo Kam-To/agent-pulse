@@ -40,7 +40,7 @@ macOS 或其他支持 Unix 套接字和 flock 的系统，Python 3.10+。Python 
 | --- | --- | --- | --- |
 | 发现、读取、观测会话 | 支持 | 支持 | 支持 |
 | 创建新会话 | `codex exec` | Print 模式 | Headless 模式 |
-| 发送消息 | 入队并请求唤醒 | 按会话 ID | 按会话 ID |
+| 发送消息 | 窗口、app-server 或队列 | 按会话 ID | 按会话 ID |
 | 继续上次工作 | `codex exec resume` | 按会话 ID | 按会话 ID |
 | 停止 Pulse 启动的任务 | 支持 | 支持 | 支持 |
 | 停止外部启动的任务 | 本地服务能控制该轮次时支持 | 不支持 | 不支持 |
@@ -111,13 +111,31 @@ printf '%s' '继续上一轮测试' | agpulse send dsh:session-12345678 - --time
 
 - 只向已发现、工作区存在且处于空闲或终止状态的主会话发送。拒绝执行中、待审批、待输入、状态未知的目标。不会退回最近会话或自动创建新会话。状态来自发送前快照，避免并发向同一 ID 发送。
 - `--dry-run` 仅核对本地目标和状态。实际发送会在原工作区使用该客户端自身的配置、工具权限与模型，可能产生费用或执行操作。请只发送可信指令。Codex 和 agy 的 CLI 参数可能包含消息文本。
-- Codex 通过 `codex queue --resume` 入队，再核对原线程新轮次内的用户文本和最终答复。agy 通过 `--conversation` 恢复，核对 JSON 中的 conversation_id。dsh 通过 `headless --session-id` 恢复，核对 sessionId、turn_end 和 final。agy 与 dsh 的非交互进程不保证同步刷新已有客户端窗口。
+- Codex 会核对原线程新轮次内的用户文本和最终答复。agy 通过 `--conversation` 恢复，核对 JSON 中的 conversation_id。dsh 通过 `headless --session-id` 恢复，核对 sessionId、turn_end 和 final。agy 与 dsh 的非交互进程不保证同步刷新已有客户端窗口。
 - 默认等待 120 秒，可用 `--timeout` 指定 1 到 86400 秒。`--json` 输出回执，包含目标 key、状态以及可用的 reply、queue_id 或 turn_id。仅 `completed` 和 `dry_run` 返回退出码 0。completed 仅代表本轮已回复。
 - `queued` 表示确认入队但尚未核实完成。`unknown` 表示超时或无法验证回执。等待结束后客户端仍可能继续工作。请先用 `agpulse read` 或 `agpulse watch --session` 核实，避免重复发送。程序不自动重试。客户端失败或中断时可能返回 `failed` 或 `interrupted`。
 
+### 选择投递路径与查询回执
+
+```bash
+agpulse send codex:01234567 "继续复测" --dry-run --json
+agpulse send codex:01234567 "继续复测" --message-id check-42 --json
+agpulse receipt check-42 --json
+```
+
+会话 `state` 描述执行状态。`list`、`read` 和 `watch` 的 JSON 中，`delivery.availability` 单独表示可投递性。可能值为 `blocked`（禁止发送）、`live`（发现直接路径）、`unconfirmed`（仅可尝试入队）、`resumable`（agy/dsh 可尝试 CLI 续聊）。
+
+`originator` 记录创建来源。macOS 也会通过持有线程写锁文件的内置进程识别 `host: desktop`。只有桌面 IPC 明确确认归属时才有 `window_owner`。IPC 依赖客户端版本，列表和共享快照最多探测最近 40 个 Codex 会话的窗口。旧线程可用独立的 `read` 按需检查。`--files-only` 跳过实时探测。
+
+Codex 默认依次考虑原窗口、已加载且空闲的 app-server 线程和 `codex queue --resume`。可用 `--route gui`、`--route app-server` 或 `--route queue` 限定路径。直投前重新确认目标，路径已变化可能返回 `refused`。已经发起投递后遇到超时不会改走其他路径重发。`started` 表示新轮次已启动，仍需核对结果。
+
+自动化调用应为每次逻辑发送指定唯一且不敏感的 `--message-id`（1–128 位英文字母、数字及 `._:-`，字母或数字开头）。省略时每次生成新 UUID。相同 ID、目标和原文返回已有回执及 `duplicate: true`，换内容或目标会报错。跨进程须共用同一个 `AGPULSE_HOME`。去重仅适用于 `send`，不含 `create` 和 `resume`。
+
+私有目录 `~/.agpulse` 下的 `deliveries.sqlite3` 持久保存 ID、输入摘要哈希与投递元数据，不保存原文和回复。查询未完成的 Codex 回执会按需核对新增日志。直投按轮次或客户端消息 ID 识别，队列依赖发送后唯一匹配的用户输入，若多人同时发送相同文本仍可能混淆。必要时用 `read` 核实。无需启动后台服务。
+
 ## 事件语义
 
-`watch --json` 每行包含 `event`、观测时间 `timestamp` 及会话元数据（`key`、`agent`、`id`、`title`、`cwd`、`updated_at`、`state`、`turn_id`、`child`）。没有消息正文数组。标题可能由首条消息或预览生成。
+`watch --json` 每行包含 `event`、观测时间 `timestamp` 及会话元数据（`key`、`agent`、`id`、`title`、`cwd`、`updated_at`、`state`、`turn_id`、`child`、`delivery`）。没有消息正文数组。标题可能由首条消息或预览生成。
 
 | 事件 | 含义 |
 | --- | --- |

@@ -8,7 +8,7 @@ import unicodedata
 from datetime import datetime
 from pathlib import Path
 
-from . import actions, agy, codex, daemon, dsh, live, send
+from . import actions, agy, codex, daemon, dispatch, dsh, live, receipts, runtime
 from .common import clean, iso, warn
 
 AGENTS = {"codex": codex, "agy": agy, "dsh": dsh}
@@ -56,6 +56,10 @@ def parser():
             q.add_argument("--workspace", "-w", default=".", help="现有工作目录，默认当前目录")
         else:
             q.add_argument("session", help="完整 ID 或唯一前缀，建议带客户端名")
+        if cmd == "send":
+            q.add_argument("--message-id", help="可重用的投递 ID，相同 ID 不重复发送")
+            q.add_argument("--route", choices=("auto", "gui", "app-server", "queue"), default="auto",
+                           help="指定 Codex 投递途径，默认自动选择")
         if cmd != "stop":
             if cmd == "resume":
                 q.add_argument("message", nargs="?", default=actions.CONTINUE, help="可选续聊指令，- 从 stdin 读取")
@@ -65,6 +69,9 @@ def parser():
         q.add_argument("--json", action="store_true")
         q.add_argument("--dry-run", action="store_true", help="只核对目标，不执行")
         q.set_defaults(files_only=False, include_children=False)
+    q = subs.add_parser("receipt", help="检查投递回执，绝不重新发送")
+    q.add_argument("message_id")
+    q.add_argument("--json", action="store_true")
     q = subs.add_parser("daemon", help="管理后台共享观测服务")
     q.add_argument("action", nargs="?", default="start", choices=("start", "status", "stop", "run"))
     q.add_argument("--interval", type=float, default=3, help="共享扫描间隔（秒）")
@@ -108,7 +115,14 @@ class Catalog:
                 self.error.add(agent)
                 found = self.previous.get(agent, [])
             rows.extend(s for s in found if fits(s.cwd, getattr(self.args, "workspace", None)))
-        return sorted(rows, key=lambda s: (-s.updated, s.key))
+        rows.sort(key=lambda s: (-s.updated, s.key))
+        if not self.args.files_only and "codex" not in self.error:
+            spec = getattr(self.args, "session", None)
+            targets = [s for s in rows if s.agent == "codex"]
+            if spec:
+                targets = [s for s in targets if s.id.startswith(spec) or s.key.startswith(spec)]
+            live.windows(targets[:40])
+        return rows
 
 
 def resolve(rows, spec):
@@ -130,6 +144,9 @@ def diff(old, new):
                 "waiting_input": "input.requested", "waiting_approval": "approval.requested",
                 "completed": "turn.completed", "failed": "turn.failed", "interrupted": "turn.interrupted",
                 "idle": "session.idle"}.get(new.state, "session.updated")
+    if ((old.window, old.desktop_probe, old.desktop_writer, old.server) !=
+            (new.window, new.desktop_probe, new.desktop_writer, new.server)):
+        return "session.updated"
     if (new.updated, new.revision, new.title, new.cwd) != (old.updated, old.revision, old.title, old.cwd):
         return "session.updated"
     return None
@@ -202,13 +219,13 @@ def display(rows, limit):
     if not rows:
         print("没有匹配的会话")
         return
-    print("最近更新      会话                       状态        工作区              标题")
+    print("最近更新      会话                       状态        投递路径    工作区              标题")
     for s in rows[:limit]:
         n = 15
         while n < len(s.id) and any(t is not s and t.key.startswith(f"{s.agent}:{s.id[:n]}") for t in rows):
             n += 1
         when = datetime.fromtimestamp(s.updated).strftime("%m-%d %H:%M") if s.updated else "     -     "
-        print(when, column(f"{s.agent}:{s.id[:n]}", 25), column(STATES[s.state], 10),
+        print(when, column(f"{s.agent}:{s.id[:n]}", 25), column(STATES[s.state], 10), column(s.delivery()["route"] or "-", 10),
               column(Path(s.cwd).name or "-", 18), column(s.title or "(无标题)", 54).rstrip())
 
 
@@ -231,8 +248,11 @@ def execute(args, catalog):
     if args.cmd == "stop":
         return actions.stop(target, args.dry_run)
     if args.cmd == "resume":
-        return actions.resume(target, prompt, args.timeout, args.dry_run)
-    return send.deliver(target, prompt, args.timeout, args.dry_run)
+        if args.dry_run:
+            return actions.resume(target, prompt, args.timeout, True)
+        with runtime.delivery_lock(target.key):
+            return actions.resume(target, prompt, args.timeout, False)
+    return dispatch.dispatch(target, prompt, args.timeout, args.dry_run, args.route, args.message_id)
 
 
 def present(result, as_json):
@@ -240,6 +260,8 @@ def present(result, as_json):
         emit(result)
     else:
         print(result.get("key", result.get("agent", "")), result["status"], clean(result.get("cwd")))
+        if result.get("route"):
+            print("route", result["route"], result.get("message_id", ""), "重复请求，未重发" if result.get("duplicate") else "")
         if result.get("queue_id"):
             print("queue", result["queue_id"])
         for line in (result.get("reply") or result.get("detail") or "").splitlines():
@@ -260,6 +282,8 @@ def main(argv=None):
         args.agent = spec.split(":")[0]
     catalog = Catalog(args)
     try:
+        if args.cmd == "receipt":
+            return present(receipts.lookup(args.message_id), args.json)
         if args.cmd in ("watch", "daemon"):
             if not math.isfinite(args.interval) or not 0.2 <= args.interval <= 86400:
                 p.error("--interval 范围为 0.2 到 86400 秒")

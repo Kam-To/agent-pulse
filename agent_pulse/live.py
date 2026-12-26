@@ -9,6 +9,7 @@ import socket
 import struct
 import time
 
+from . import desktop
 from .common import root, warn
 
 
@@ -32,8 +33,10 @@ class Connection:
     def send(self, data, code=1):
         size = len(data)
         mask = os.urandom(4)
-        prefix = bytes([128 | code, 128 | min(126, size)])
-        if size >= 126:
+        prefix = bytes([128 | code, 128 | (127 if size > 65535 else min(126, size))])
+        if size > 65535:
+            prefix += struct.pack(">Q", size)
+        elif size >= 126:
             prefix += struct.pack(">H", size)
         self.sock.sendall(prefix + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
 
@@ -107,8 +110,31 @@ def connection():
             c.http.close()
 
 
+PROBE_ERRORS = (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError)
+
+
+def windows(rows):
+    by_id = {s.id: s for s in rows if not s.child}
+    if not by_id:
+        return
+    writers = desktop.desktop_writers(by_id)
+    for s in by_id.values():
+        s.desktop_writer = s.id in writers
+        s.window, s.desktop_probe = None, "unavailable"
+    try:
+        with desktop.connect() as gui:
+            if gui:
+                for sid, owner in gui.owners(by_id):
+                    by_id[sid].window = owner
+                    by_id[sid].desktop_probe = "owned" if owner else "unconfirmed"
+    except PROBE_ERRORS:
+        pass  # Optional, versioned desktop IPC. Missing evidence is not a negative.
+
+
 def probe(rows):
     by_id = {row.id: row for row in rows}
+    for row in rows:
+        row.server = "unavailable"
     with connection() as c:
         if c is None or not rows:
             return
@@ -118,12 +144,19 @@ def probe(rows):
             for tid in page["data"]:
                 if tid not in by_id:
                     continue
+                by_id[tid].server = "loaded"
                 result = c.rpc("thread/read", dict(threadId=tid, includeTurns=False))
                 if result:
                     state = active_state(result["thread"]["status"])
+                    if result["thread"]["status"].get("type") == "idle":
+                        by_id[tid].server = "idle"
                     if state:
+                        by_id[tid].server = state
                         by_id[tid].state = state
             if not page.get("nextCursor"):
+                for row in rows:
+                    if row.server == "unavailable":
+                        row.server = "not_loaded"
                 return
             params = dict(cursor=page["nextCursor"])
 
@@ -147,7 +180,7 @@ class Live:
         try:
             probe(rows)
             self.unavailable = False
-        except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError):
+        except PROBE_ERRORS:
             if not self.unavailable:
                 warn("Codex 实时状态不可用，已回退到本地日志")
             self.unavailable = True

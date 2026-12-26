@@ -46,7 +46,7 @@ class Index:
             conn = stack.enter_context(database(db))
             hist = stack.enter_context(database(history)) if history else None
             cols = {r[1] for r in conn.execute("PRAGMA table_info(threads)")}
-            wanted = ["id", "name", "title", "cwd", "source", "agent_role", "agent_nickname",
+            wanted = ["id", "name", "title", "cwd", "originator", "source", "agent_role", "agent_nickname",
                       "attached_thread_parent_id", "updated_at_ms", "updated_at", "rollout_path"]
             fields = ",".join(k for k in wanted if k in cols)
             sql = f"SELECT {fields} FROM threads WHERE archived=0"
@@ -65,7 +65,8 @@ class Index:
                 child = bool("subagent" in (row.get("source") or "") or row.get("agent_role")
                              or row.get("agent_nickname") or row.get("attached_thread_parent_id"))
                 s = Session("codex", sid, (row.get("name") or row.get("title") or "")[:160],
-                            row["cwd"], stamp(row.get("updated_at_ms") or row["updated_at"]), child=child)
+                            row["cwd"], stamp(row.get("updated_at_ms") or row["updated_at"]), child=child,
+                            originator=row.get("originator") or "")
                 last = hist.execute("""SELECT turn_id,status FROM thread_turns WHERE thread_id=?
                     ORDER BY rollout_ordinal DESC LIMIT 1""", (sid,)).fetchone() if hist else None
                 if last:

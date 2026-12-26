@@ -68,7 +68,7 @@ def codex_result(latest, prompt):
         return {"status": "completed", "turn_id": latest.turn, "reply": replies[-1]}
 
 
-def wait_codex(s, prompt, deadline):
+def wait_codex(s, prompt, deadline, expected=None):
     """Poll only the destination. A queue receipt alone does not prove execution."""
     index = codex.Index()
     while time.monotonic() < deadline:
@@ -77,13 +77,16 @@ def wait_codex(s, prompt, deadline):
             if sessions:
                 latest = sessions[0]
                 terminal = latest.state in {"completed", "failed", "interrupted"}
-                if terminal and latest.turn and latest.turn != s.turn:
+                if (terminal and latest.turn and latest.turn != s.turn
+                        and (not expected or latest.turn == expected)):
                     result = codex_result(latest, prompt)
                     if result:
                         return result
         except (sqlite3.Error, OSError):
             pass  # A transient index failure must never trigger a second delivery.
         time.sleep(min(0.5, max(0, deadline - time.monotonic())))
+    if expected:
+        return {"status": "started", "turn_id": expected, "detail": "已确认启动，尚未核实完成"}
     return {"status": "queued", "detail": "仅确认入队，尚未确认原线程完成。请用 read 核对，勿重复发送"}
 
 
@@ -94,7 +97,7 @@ def invoke(cmd, *, agent, sid, cwd, input, timeout):
     return jobs.run(cmd, agent=agent, sid=sid, cwd=cwd, input=input, timeout=timeout)
 
 
-def deliver(s, prompt, timeout=120, dry_run=False):
+def deliver(s, prompt, timeout=120, dry_run=False, on_queue=None):
     check_target(s, prompt)
     cmd, stdin = command(s, prompt)
     result = dict(key=s.key, agent=s.agent, id=s.id, cwd=s.cwd)
@@ -116,6 +119,8 @@ def deliver(s, prompt, timeout=120, dry_run=False):
         receipt = QUEUE.search(proc.stdout + "\n" + proc.stderr)
         if receipt:
             result["queue_id"] = receipt[1]
+            if on_queue:
+                on_queue(receipt[1])
             return dict(result, **wait_codex(s, prompt, deadline))
     elif proc.returncode == 0:
         try:
