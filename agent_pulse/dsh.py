@@ -1,4 +1,6 @@
+import fcntl
 import re
+from dataclasses import replace
 import subprocess
 import time
 from collections import deque
@@ -76,6 +78,18 @@ def parse(path, limit=0):
     return s, list(messages)
 
 
+def abandoned(path):
+    # dsh owns an exclusive flock throughout the write handle's lifetime.
+    # A cancelled headless process can leave turn/start without turn/end.
+    try:
+        with path.with_name("session.lock").open("rb") as handle:
+            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            fcntl.flock(handle, fcntl.LOCK_UN)
+            return True
+    except OSError:
+        return False
+
+
 class Index:
     def __init__(self):
         self.cache = {}
@@ -102,8 +116,9 @@ class Index:
                 except (OSError, ValueError, EOFError):
                     warn("dsh 日志暂不可读，下一轮重试")
             if s and (children or not s.child):
-                if s.state == "running" and time.time() - s.updated > 1800:
-                    from dataclasses import replace
+                if s.state == "running" and abandoned(path):
+                    s = replace(s, state="interrupted")
+                elif s.state == "running" and time.time() - s.updated > 1800:
                     s = replace(s, state="unknown")
                 rows.append(s)
         self.cache = {s.path: self.cache[s.path] for s in rows}

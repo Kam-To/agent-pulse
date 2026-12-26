@@ -7,7 +7,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import codex
+from . import codex, jobs
 
 QUEUE = re.compile(r"Queued message ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\b", re.I)
 
@@ -56,6 +56,9 @@ def codex_result(latest, prompt):
     # Never attribute the last answer from an earlier turn to this delivery.
     rows = codex.read(latest, 1024, turn_id=latest.turn)
     users = [r["text"] for r in rows if r["role"] == "user"]
+    if not users and latest.state == "interrupted":
+        return {"status": "unknown", "turn_id": latest.turn,
+                "detail": "原线程的新轮次已中断，尚未写入用户消息，无法确认该队列项是否已消费"}
     if users != [prompt.strip()]:
         return None
     if latest.state != "completed":
@@ -84,6 +87,13 @@ def wait_codex(s, prompt, deadline):
     return {"status": "queued", "detail": "仅确认入队，尚未确认原线程完成。请用 read 核对，勿重复发送"}
 
 
+def invoke(cmd, *, agent, sid, cwd, input, timeout):
+    if agent == "codex":
+        return subprocess.run(cmd, cwd=cwd, text=True, encoding="utf-8", errors="replace",
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+    return jobs.run(cmd, agent=agent, sid=sid, cwd=cwd, input=input, timeout=timeout)
+
+
 def deliver(s, prompt, timeout=120, dry_run=False):
     check_target(s, prompt)
     cmd, stdin = command(s, prompt)
@@ -97,9 +107,9 @@ def deliver(s, prompt, timeout=120, dry_run=False):
     cmd[0] = str(Path(binary).absolute())
     deadline = time.monotonic() + timeout
     try:
-        proc = subprocess.run(cmd, cwd=s.cwd, text=True, encoding="utf-8", errors="replace",
-                              input=stdin, stdin=subprocess.DEVNULL if stdin is None else None,
-                              capture_output=True, timeout=timeout)
+        proc = invoke(cmd, agent=s.agent, sid=s.id, cwd=s.cwd, input=stdin, timeout=timeout)
+        if getattr(proc, "stopped", False):
+            return dict(result, status="interrupted")
     except subprocess.TimeoutExpired:
         return dict(result, status="unknown", detail="客户端超时，执行结果未知，请先用 read 核对")
     if s.agent == "codex":

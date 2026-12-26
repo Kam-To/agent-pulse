@@ -1,4 +1,5 @@
-"""Optional local Codex status probe. Never start a server or load a thread."""
+"""Local Codex status and targeted interrupt. Never start a server or load a thread."""
+from contextlib import contextmanager
 import base64
 import hashlib
 import http.client
@@ -87,35 +88,55 @@ def active_state(status):
     return "running"
 
 
-def probe(rows):
+@contextmanager
+def connection():
     endpoint = root("CODEX_HOME", "~/.codex") / "app-server-control/app-server-control.sock"
-    if not rows or not endpoint.is_socket():
-        return True
-    by_id = {row.id: row for row in rows}
+    if not endpoint.is_socket():
+        yield None
+        return
     with socket.socket(socket.AF_UNIX) as sock:
         sock.settimeout(1)
         sock.connect(str(endpoint))
         c = Connection(sock)
         try:
-            if not c.rpc("initialize", {"clientInfo": {"name": "agpulse", "version": "0.2.0"}}):
+            if not c.rpc("initialize", {"clientInfo": {"name": "agpulse", "version": "0.3.0"}}):
                 raise ConnectionError
             c.send(b'{"method":"initialized"}')
-            params = {}
-            while True:
-                page = c.rpc("thread/loaded/list", params)
-                for tid in page["data"]:
-                    if tid not in by_id:
-                        continue
-                    result = c.rpc("thread/read", dict(threadId=tid, includeTurns=False))
-                    if result:
-                        state = active_state(result["thread"]["status"])
-                        if state:
-                            by_id[tid].state = state
-                if not page.get("nextCursor"):
-                    return True
-                params = dict(cursor=page["nextCursor"])
+            yield c
         finally:
             c.http.close()
+
+
+def probe(rows):
+    by_id = {row.id: row for row in rows}
+    with connection() as c:
+        if c is None or not rows:
+            return
+        params = {}
+        while True:
+            page = c.rpc("thread/loaded/list", params)
+            for tid in page["data"]:
+                if tid not in by_id:
+                    continue
+                result = c.rpc("thread/read", dict(threadId=tid, includeTurns=False))
+                if result:
+                    state = active_state(result["thread"]["status"])
+                    if state:
+                        by_id[tid].state = state
+            if not page.get("nextCursor"):
+                return
+            params = dict(cursor=page["nextCursor"])
+
+
+def interrupt(session):
+    # The server checks the expected turn ID. Never substitute a newer turn.
+    with connection() as c:
+        if c is None:
+            return False
+        response = c.rpc("thread/read", dict(threadId=session.id, includeTurns=False))
+        if not response or not active_state(response["thread"]["status"]):
+            return False
+        return c.rpc("turn/interrupt", dict(threadId=session.id, turnId=session.turn)) is not None
 
 
 class Live:

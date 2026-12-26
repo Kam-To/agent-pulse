@@ -8,7 +8,7 @@ import unicodedata
 from datetime import datetime
 from pathlib import Path
 
-from . import agy, codex, dsh, live, send
+from . import actions, agy, codex, daemon, dsh, live, send
 from .common import clean, iso, warn
 
 AGENTS = {"codex": codex, "agy": agy, "dsh": dsh}
@@ -24,7 +24,7 @@ def positive(v):
 
 
 def parser():
-    p = argparse.ArgumentParser(prog="agpulse", description="Agent Pulse · 观测本地 Agent 会话，向原会话发送消息")
+    p = argparse.ArgumentParser(prog="agpulse", description="Agent Pulse · 观测、创建、继续和停止本地 Agent 会话")
     subs = p.add_subparsers(dest="cmd", required=True)
     for cmd, help_text in [("list", "列出本地会话"), ("read", "读取最近的可见对话"), ("watch", "持续输出会话变化")]:
         q = subs.add_parser(cmd, help=help_text, description=help_text)
@@ -33,6 +33,7 @@ def parser():
         q.add_argument("--files-only", action="store_true", help="不查询本机 Codex 服务的实时状态")
         q.add_argument("--include-children", action="store_true", help="包含子会话和 Codex 侧边线程")
         if cmd != "read":
+            q.add_argument("--daemon", action="store_true", help="使用后台观测服务共享的快照")
             q.add_argument("--workspace", "-w", help="工作区路径（含子目录）或目录名")
         if cmd == "read":
             q.add_argument("session", help="ID 或唯一前缀，可带 codex: / agy: / dsh:")
@@ -44,14 +45,31 @@ def parser():
         else:
             q.add_argument("--limit", "-n", type=positive, default=10 if cmd == "read" else None,
                            help="最近 N 条，list 默认全部，read 默认 10 条")
-    q = subs.add_parser("send", help="向空闲主会话发送一次消息并等待本轮结果")
-    q.add_argument("session", help="完整 ID 或唯一前缀，建议带客户端名")
-    q.add_argument("message", help="消息内容，传 - 从 stdin 读取")
-    q.add_argument("--agent", "-a", choices=AGENTS)
+    for cmd, help_text in [("create", "在指定工作区创建会话并运行首轮"),
+                           ("send", "向空闲主会话发送一次消息并等待结果"),
+                           ("resume", "唤醒原会话，默认继续上一轮工作"),
+                           ("stop", "停止指定会话正在运行的任务")]:
+        q = subs.add_parser(cmd, help=help_text)
+        q.add_argument("--agent", "-a", choices=AGENTS)
+        if cmd == "create":
+            q.epilog = "也可使用 agpulse create codex -w 目录 消息"
+            q.add_argument("--workspace", "-w", default=".", help="现有工作目录，默认当前目录")
+        else:
+            q.add_argument("session", help="完整 ID 或唯一前缀，建议带客户端名")
+        if cmd != "stop":
+            if cmd == "resume":
+                q.add_argument("message", nargs="?", default=actions.CONTINUE, help="可选续聊指令，- 从 stdin 读取")
+            else:
+                q.add_argument("message", help="消息内容，传 - 从 stdin 读取")
+            q.add_argument("--timeout", type=positive, default=120, help="等待秒数，默认 120")
+        q.add_argument("--json", action="store_true")
+        q.add_argument("--dry-run", action="store_true", help="只核对目标，不执行")
+        q.set_defaults(files_only=False, include_children=False)
+    q = subs.add_parser("daemon", help="管理后台共享观测服务")
+    q.add_argument("action", nargs="?", default="start", choices=("start", "status", "stop", "run"))
+    q.add_argument("--interval", type=float, default=3, help="共享扫描间隔（秒）")
     q.add_argument("--json", action="store_true")
-    q.add_argument("--dry-run", action="store_true", help="只核对目标与状态，不发送")
-    q.add_argument("--timeout", type=positive, default=120, help="等待秒数，默认 120")
-    q.set_defaults(files_only=False, include_children=False)
+    q.set_defaults(agent=None, workspace=None, files_only=False, include_children=False)
     return p
 
 
@@ -130,11 +148,23 @@ def emit(obj):
     print(json.dumps(obj, ensure_ascii=False), flush=True)
 
 
+def samples(catalog, args):
+    if args.daemon:
+        for rows, errors in daemon.snapshots(args, fits):
+            if errors and errors != catalog.error:
+                warn("观测服务读取失败，部分状态可能过期：" + ", ".join(sorted(errors)))
+            catalog.error = errors
+            yield rows
+    else:
+        while True:
+            yield catalog.scan()
+            time.sleep(args.interval)
+
+
 def watch(catalog, args):
     previous = None
     key = None
-    while True:
-        rows = catalog.scan()
+    for rows in samples(catalog, args):
         if args.session:
             if key is None:
                 key = resolve(rows, args.session).key
@@ -155,7 +185,7 @@ def watch(catalog, args):
         if args.once:
             return 1 if catalog.error else 0
         previous = current
-        time.sleep(args.interval)
+    return 0
 
 
 def column(value, width):
@@ -182,40 +212,74 @@ def display(rows, limit):
               column(Path(s.cwd).name or "-", 18), column(s.title or "(无标题)", 54).rstrip())
 
 
+def execute(args, catalog):
+    if args.cmd != "stop":
+        if args.timeout > 86400:
+            raise ValueError("--timeout 不能超过 86400")
+        prompt = sys.stdin.read() if args.message == "-" else args.message
+    if args.cmd == "create":
+        if not args.agent:
+            raise ValueError("请用位置参数或 --agent 指定一个客户端")
+        return actions.create(args.agent, args.workspace, prompt, args.timeout, args.dry_run)
+    rows = catalog.scan()
+    if catalog.error:
+        raise ValueError("会话列表不完整，请明确指定可用的 --agent")
+    target = resolve(rows, args.session)
+    raw_id = args.session.split(":", 1)[-1]
+    if raw_id != target.id and len(raw_id.removeprefix("session-").removeprefix("cmhub-")) < 6:
+        raise ValueError("请使用完整 ID 或至少 6 位的唯一前缀（不含 session- 或 cmhub-）")
+    if args.cmd == "stop":
+        return actions.stop(target, args.dry_run)
+    if args.cmd == "resume":
+        return actions.resume(target, prompt, args.timeout, args.dry_run)
+    return send.deliver(target, prompt, args.timeout, args.dry_run)
+
+
+def present(result, as_json):
+    if as_json:
+        emit(result)
+    else:
+        print(result.get("key", result.get("agent", "")), result["status"], clean(result.get("cwd")))
+        if result.get("queue_id"):
+            print("queue", result["queue_id"])
+        for line in (result.get("reply") or result.get("detail") or "").splitlines():
+            print(clean(line, strip=False))
+    return 0 if result["status"] in ("completed", "dry_run", "stopped", "interrupt_requested") else 1
+
+
 def main(argv=None):
     p = parser()
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if len(argv) > 1 and argv[0] == "create" and argv[1] in AGENTS:
+        if "--agent" in argv or "-a" in argv:
+            p.error("重复指定客户端")
+        argv.insert(1, "--agent")
     args = p.parse_args(argv)
     spec = getattr(args, "session", None)
     if spec and ":" in spec and not args.agent and spec.split(":")[0] in AGENTS:
         args.agent = spec.split(":")[0]
     catalog = Catalog(args)
     try:
-        if args.cmd == "watch":
+        if args.cmd in ("watch", "daemon"):
             if not math.isfinite(args.interval) or not 0.2 <= args.interval <= 86400:
                 p.error("--interval 范围为 0.2 到 86400 秒")
-            return watch(catalog, args)
-        if args.cmd == "send":
-            if args.timeout > 86400:
-                p.error("--timeout 不能超过 86400")
-            prompt = sys.stdin.read() if args.message == "-" else args.message
-            rows = catalog.scan()
-            if catalog.error:
-                raise ValueError("会话列表不完整，请明确指定可用的 --agent")
-            target = resolve(rows, spec)
-            raw_id = spec.split(":", 1)[-1]
-            if raw_id != target.id and len(raw_id.removeprefix("session-").removeprefix("cmhub-")) < 6:
-                raise ValueError("请使用完整 ID 或至少 6 位的唯一前缀（不含 session- 或 cmhub-）")
-            result = send.deliver(target, prompt, args.timeout, args.dry_run)
+            if args.cmd == "watch":
+                return watch(catalog, args)
+            result = daemon.manage(args, catalog)
             if args.json:
                 emit(result)
+            elif result["status"] == "running":
+                print(f"运行中 · PID {result['pid']} · {result['sessions']} 个会话 · 每 {result['interval']:g} 秒")
+                if result["errors"]:
+                    warn("读取失败：" + ", ".join(result["errors"]))
             else:
-                print(target.key, result["status"], clean(target.cwd))
-                if result.get("queue_id"):
-                    print("queue", result["queue_id"])
-                for line in (result.get("reply") or result.get("detail") or "").splitlines():
-                    print(clean(line, strip=False))
-            return 0 if result["status"] in ("completed", "dry_run") else 1
-        rows = catalog.scan()
+                print("观测服务已停止")
+            return 0
+        if args.cmd in ("create", "send", "resume", "stop"):
+            return present(execute(args, catalog), args.json)
+        rows = next(samples(catalog, args), None) if args.cmd == "list" else catalog.scan()
+        if rows is None:
+            raise RuntimeError("未收到后台观测快照")
         if args.cmd == "list":
             if args.json:
                 emit([s.public() for s in rows[:args.limit]])
@@ -240,7 +304,7 @@ def main(argv=None):
     except BrokenPipeError:
         return 0
     except (ValueError, OSError, sqlite3.Error, RuntimeError, EOFError) as exc:
-        if args.cmd == "send" and args.json:
+        if args.json:
             emit({"status": "error", "detail": str(exc)})
         else:
             warn(exc)

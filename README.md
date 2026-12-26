@@ -1,10 +1,10 @@
 # Agent Pulse
 
-本机 Agent 会话观测与续聊 CLI，支持 Codex、Antigravity CLI（agy）和 DeepSeek Harness（dsh）。list、read、watch 只读。只有显式执行 send 才会调用本机客户端向已有会话投递消息。
+在终端里查看、创建、继续和停止本机 Codex、Antigravity CLI（agy）和 DeepSeek Harness（dsh）会话。观测功能无需调用模型。创建或续聊会使用相应客户端的模型和工具权限。
 
 ## 使用
 
-Python 3.10+。Python 3.14 可直接读取 Zstandard 压缩的 dsh 日志，较早版本需要 PATH 中有 `zstd`。macOS 已实测。
+macOS 或其他支持 Unix 套接字和 flock 的系统，Python 3.10+。Python 3.14 可直接读取 Zstandard 压缩的 dsh 日志，较早版本需要 PATH 中有 `zstd`。macOS 已实测。
 
 在项目目录直接运行 `./agpulse`。需要在任意目录使用时，可将可执行文件软链接到 PATH（例如 `ln -s "$PWD/agpulse" ~/.local/bin/agpulse`），或者在虚拟环境中使用 `python3 -m pip install .`。
 
@@ -24,6 +24,39 @@ agpulse watch --once --json
 - `read` 接受列表中的短标识、完整 ID 或唯一前缀。默认最后 10 条可见消息，包含助手进度和最终回答。无可用正文时 JSON 返回空数组及 `has_messages: false`。前缀冲突时给出错误。程序调用建议使用 JSON 中的完整 `key`。
 - `watch` 每 3 秒取样，默认先建立基线，之后才输出变化。Ctrl+C 停止。`--initial` 先输出快照，`--once` 输出一次快照后退出。`--json` 输出每行一个 JSON 对象，无额外日志。警告输出到 stderr。重启不补发离线期间的历史事件。
 - 三个命令都支持 `--agent codex|agy|dsh`、`--json`、`--include-children` 和 `--files-only`。时间在 JSON 中是 UTC ISO 8601，终端列表和监控显示本地时间。输出含本机路径、标题或预览，阅读正文时可能含敏感信息，请勿直接转发。默认不导出工具调用、系统指令或模型思考字段。
+
+## 创建、继续和停止
+
+```bash
+agpulse create codex -w "$HOME/projects/demo" "只读检查测试失败原因" --json
+agpulse create agy "阅读当前目录的 README"
+agpulse create dsh "总结这个项目" --dry-run
+
+agpulse resume codex:01234567
+agpulse resume agy:89abcdef "接着核对最后一项"
+agpulse stop dsh:session-12345678 --dry-run
+agpulse stop dsh:session-12345678
+```
+
+- `create` 在现有目录执行首轮，省略工作区时使用当前目录。支持位置参数或 `--agent`。调用原生 CLI 的非交互模式，返回新会话 ID 和首轮结果。Codex 使用 `exec --skip-git-repo-check` 支持普通目录，请选择可信目录。命令运行时可在另一个终端用 `list` 查看新 ID。
+- `resume` 会真实发起新一轮。省略消息时会请 Agent 在原授权范围内继续未完成的工作，已完成或需要确认时只报告状态。Codex 使用 `exec resume`，agy 和 dsh 使用与 `send` 相同的精确 ID 续聊方式。Codex 原队列中未消费的消息可能随后执行，先核实再继续。
+- `create` 和 `resume` 支持 `--json`、`--dry-run`、`--timeout 秒`（默认 120）及用 `-` 从标准输入读取。只通过实际客户端回执核对会话，不保证已有 GUI 窗口实时刷新。
+- `stop` 只中断当前任务，保留历史。对 Pulse 正在管理的前台客户端，请求其父进程先发送中断信号，超时后结束该子进程。对 Codex 队列投递和外部会话，尝试用本地 app-server 按线程及轮次 ID 中断。`stopped` 表示受管客户端已退出或原轮次已确认中断，`interrupt_requested` 表示服务已接受、尚未确认。操作不会撤销已经发生的更改，也无法保证独立后台工具已退出。
+- 不根据进程名或工作区猜测目标。外部自行启动的 agy、dsh 会话缺乏可精确控制的句柄时返回 `unsupported`。没有可停止的任务时返回 `not_running`。以上两种情形退出码为 1。用 `--dry-run` 可预览目标，不保证实际中断成功。
+
+## 后台共享观测
+
+```bash
+agpulse daemon start --interval 3
+agpulse daemon status --json
+agpulse list --daemon
+agpulse watch --daemon --initial --json
+agpulse daemon stop
+```
+
+单独运行 `agpulse daemon` 相当于 `start`，`daemon run` 留在前台。多个订阅者共享一次扫描。使用 `--daemon` 后由服务控制取样间隔，支持按客户端、工作区和会话筛选。此模式只提供默认主会话快照，不支持 `--files-only` 或 `--include-children`。不带 `--daemon` 时仍可独立运行。停止观测服务不会停止任何 Agent。
+
+服务不监听网络端口，通过当前用户私有目录 `~/.agpulse`（可设 `AGPULSE_HOME`，权限 700）中的 Unix socket 通信。运行任务与停止命令需共用该目录。只在内存保留最新会话快照，不保存对话正文。目录内可能保留用于防止重复启动的空锁文件。服务不配置开机自启。
 
 ## 向原会话发消息
 
@@ -62,7 +95,7 @@ printf '%s' '继续上一轮测试' | agpulse send dsh:session-12345678 - --time
 | --- | --- |
 | Codex | `CODEX_HOME` 或 `~/.codex` 下的 state 和 thread_history 只读 SQLite 索引、sessions 中的 JSONL。优先取未压缩日志，历史正文可回退到数据库。默认通过已有 Unix socket 查询已加载线程的状态（不请求对话），用 `--files-only` 禁用。仅依靠文件无法可靠识别审批。 |
 | agy | `ANTIGRAVITY_HOME` 或 `~/.gemini/antigravity-cli` 的 conversation_summaries.db 及 brain 下的 transcript.jsonl。只有索引的会话保留元数据。空闲状态来自索引，轮次标记使用最后输入时间或步骤。 |
-| dsh | `DSH_HOME` 或 `~/.dsh` 下 sessions/项目/会话 中最新版本的 session[.vN].jsonl[.zstd]。按文件签名缓存状态，变化时重新解析相应文件。实测 v4。 |
+| dsh | `DSH_HOME` 或 `~/.dsh` 下 sessions/项目/会话 中最新版本的 session[.vN].jsonl[.zstd]。按文件签名缓存状态，变化时重新解析相应文件。实测 v4。若头部记录了运行中的轮次但没有结束事件，且既有 session.lock 可取得共享锁，则视为写入进程已退出、该轮中断。 |
 
 观测命令只读本机数据，缓存留在当前进程。Codex 与 dsh 未结束且超过 30 分钟无更新的文件状态降级为未知。各客户端的内部存储格式可能随版本变化。默认只查上述目录。未启用任何自动化。
 

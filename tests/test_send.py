@@ -22,7 +22,7 @@ class SendTests(unittest.TestCase):
         which = patch.object(send.shutil, "which", return_value="/test/bin/agent")
         which.start()
         self.addCleanup(which.stop)
-        run = patch.object(send.subprocess, "run")
+        run = patch.object(send, "invoke")
         self.run = run.start()
         self.addCleanup(run.stop)
 
