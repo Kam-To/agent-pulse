@@ -89,6 +89,20 @@ agpulse watch --session codex:01234567 --initial
 
 `read` returns the latest 10 visible messages by default, including progress updates and final answers. Empty transcripts return `messages: []` and `has_messages: false`. `watch` starts with a baseline and prints changes until you press Ctrl+C. Add `--initial` to include the baseline or `--once` to print one snapshot and exit.
 
+### Read a specific turn or follow new messages
+
+```bash
+agpulse read codex:01234567 --turn "$TURN_ID" --json
+agpulse read codex:01234567 --since "$NEXT_CURSOR" -n 20 --json
+agpulse read codex:01234567 --since start -n 20 --json
+```
+
+- **Exact turn.** Use the full `turn_id` from a Codex or dsh receipt. `--turn` returns the last N visible messages of that turn (default 10). It fails if there are none. It never substitutes the newest answer. Codex progress messages may have `phase: commentary`. For agy, the message's `turn_id` is the explicit input's local `step_index` when available, not its session timestamp. Messages without an identifiable turn have a null ID.
+- **State.** Under `--turn`, `turn_id` and `turn_state` describe the requested turn. `latest_turn_id`, `state` and `delivery` describe the current session. Historical status is `unknown` when unavailable. A completed turn can still report a failed test.
+- **Incremental read.** Save the opaque `next_cursor` from a successful JSON read. Pass it as `--since` to read strictly after the last returned message, oldest first. A normal read starts at the latest N messages. Use `--since start` to replay from the beginning. A cursor from `--turn` follows the whole session after that page. The two flags are mutually exclusive.
+- **Pagination.** While `has_more` is true, continue with the returned cursor. Save it only after processing the page. An empty poll returns `messages: []` and preserves the cursor. Replaying an earlier cursor is safe and can return the same messages. No server or saved read state is required.
+- **Recovery.** Cursors are bound to a session and a visible record. If that record is missing or changed, the command fails. Inspect the session before choosing a new baseline. Codex seeks into JSONL or queries the local SQLite history. agy and dsh may scan preceding records to recover turn boundaries.
+
 ### Start or continue work
 
 ```bash
@@ -157,7 +171,7 @@ The daemon sets the polling interval for subscribers and serves the default main
 <details>
 <summary>Watch events and delivery receipts</summary>
 
-`agpulse watch --json` emits one JSON object per line. Each carries `event`, observation time `timestamp`, and session fields `key`, `agent`, `id`, `title`, `cwd`, `updated_at`, `state`, `turn_id` `child` and `delivery`. JSON timestamps use UTC. Terminal times use local time. Warnings go to stderr.
+`agpulse watch --json` emits one JSON object per line. Each carries `event`, observation time `timestamp`, and session fields `key`, `agent`, `id`, `title`, `cwd`, `updated_at`, `state`, `turn_id`, `child` and `delivery`. JSON timestamps use UTC. Terminal times use local time. Warnings go to stderr.
 
 | Event | Meaning |
 | --- | --- |

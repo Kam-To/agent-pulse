@@ -168,6 +168,124 @@ class Local(unittest.TestCase):
         self.cli("read","missing",code=1)
         self.cli("watch","--interval","nan",code=2)
 
+    def read_json(self, key, *args, code=0):
+        return json.loads(self.cli("read", key, "--files-only", "--json", *args, code=code))
+
+    def test_read_turn_exact_then_follow(self):
+        self.setup_codex()
+        write(self.log, event("task_started", "a"),
+              event("item_completed", "a", item={"type":"UserMessage", "text":"test WS"}),
+              event("item_completed", "a", item={"type":"AgentMessage","text":"checking","phase":"commentary"}),
+              event("item_completed", "a", item={"type":"AgentMessage","text":"WS down","phase":"final_answer"}),
+              event("turn_failed", "a"), event("task_started", "ab"),
+              event("item_completed", "ab", item={"type":"AgentMessage","text":"UI passed"}),
+              event("task_complete", "ab"))
+        self.db(self.c / "thread_history_1.sqlite",
+                "INSERT INTO thread_turns VALUES('c1','a','failed',1),('c1','ab','completed',2);")
+        page = self.read_json("codex:c1","--turn","a")
+        self.assertEqual((page["turn_state"], page["state"]), ("failed", "completed"))
+        self.assertEqual(page["turn_id"], "a")
+        self.assertEqual(page["latest_turn_id"], "ab")
+        self.assertEqual([m["text"] for m in page["messages"]], ["test WS","checking","WS down"])
+        self.assertTrue(all(m["turn_id"] == "a" for m in page["messages"]))
+        self.assertEqual(page["messages"][-1]["phase"], "final_answer")
+        one = self.read_json("c1","--turn","a","-n","1")
+        self.assertEqual(one["messages"], page["messages"][-1:])
+        later = self.read_json("c1","--since",page["next_cursor"])
+        self.assertEqual([m["text"] for m in later["messages"]], ["UI passed"])
+        self.assertEqual(later["messages"][0]["turn_id"], "ab")
+        bad = self.read_json("c1","--turn","missing",code=1)
+        self.assertEqual(bad["status"],"error")
+        self.assertNotIn("messages", bad)
+        self.cli("read","c1","--turn","a","--since","start",code=2)
+
+    def test_incremental_paging_duplicate_text_partial_writes(self):
+        self.setup_codex()
+        msg = event("item_completed",item={"type":"AgentMessage","text":"identical"})
+        write(self.log, msg, msg, event("item_completed",item={"type":"Reasoning","text":"private"}), msg)
+        page = self.read_json("c1","--since","start","-n","1")
+        self.assertTrue(page["has_more"])
+        self.assertEqual(len(page["messages"]),1)
+        cursor = page["next_cursor"]
+        self.assertNotIn("identical",cursor)
+        rest = self.read_json("c1","--since",cursor,"-n","2")
+        self.assertEqual([m["text"] for m in rest["messages"]],["identical"]*2)
+        self.assertFalse(rest["has_more"])
+        self.assertEqual(rest, self.read_json("c1","--since",cursor,"-n","2"))
+        cursor = rest["next_cursor"]
+        with self.log.open("ab") as f:
+            f.write(json.dumps(msg).encode())
+        empty = self.read_json("c1","--since",cursor)
+        self.assertFalse(empty["has_messages"])
+        self.assertEqual(empty["next_cursor"],cursor)
+        with self.log.open("ab") as f:
+            f.write(b"\n")
+        new = self.read_json("c1","--since",cursor)
+        self.assertEqual(len(new["messages"]),1)
+        self.assertNotEqual(new["next_cursor"],cursor)
+
+    def test_cursor_rejects_wrong_session_rewrite_and_invalid_input(self):
+        self.setup_codex()
+        write(self.log,event("item_completed",item={"type":"UserMessage","text":"before"}))
+        cursor = self.read_json("c1")["next_cursor"]
+        self.db(self.c/"state_10.sqlite","INSERT INTO threads SELECT 'c2',title,cwd,source,archived,updated_at,rollout_path,null FROM threads WHERE id='c1';")
+        for key,token in [("c2",cursor),("c1",""),("c1","not-a-cursor"),("c1",cursor+"x")]:
+            self.assertEqual(self.read_json(key,"--since",token,code=1)["status"],"error")
+        self.log.write_bytes(self.log.read_bytes().replace(b"before",b"after!"))
+        self.read_json("c1","--since",cursor,code=1)
+        self.log.write_bytes(b"")
+        self.read_json("c1","--since",cursor,code=1)
+
+    def test_history_turn_and_forward_pagination(self):
+        self.setup_codex()
+        db = self.c/"thread_history_1.sqlite"
+        self.db(db, "ALTER TABLE thread_items ADD COLUMN turn_id; UPDATE thread_items SET turn_id='old';")
+        baseline = self.read_json("c1","--turn","old")
+        self.db(db, "", [("INSERT INTO thread_items VALUES(?,?,?,?,?,?)",
+                          ("c1","agentMessage",json.dumps({"type":"agentMessage","text":t}),0,i,t))
+                          for i,t in [(1,"next"),(2,"last")]])
+        page = self.read_json("c1","--since",baseline["next_cursor"],"-n","1")
+        self.assertEqual(page["messages"][0]["text"], "next")
+        self.assertTrue(page["has_more"])
+        page = self.read_json("c1","--since",page["next_cursor"])
+        self.assertEqual(page["messages"][0]["turn_id"], "last")
+        self.assertFalse(page["has_more"])
+
+    def test_legacy_codex_does_not_duplicate_modern_messages(self):
+        self.setup_codex()
+        write(self.log,event("agent_message",message="legacy"))
+        initial = self.read_json("c1","--since","start")
+        self.assertEqual(initial["messages"][0]["text"], "legacy")
+        write(self.log,event("item_completed",item={"type":"AgentMessage","text":"modern"}))
+        self.assertEqual([m["text"] for m in self.read_json("c1","--since","start")["messages"]], ["modern"])
+        self.read_json("c1","--since",initial["next_cursor"],code=1)
+
+    def test_agy_turn_and_empty_baseline(self):
+        self.trace.parent.mkdir(parents=True)
+        self.trace.touch()
+        cursor = self.read_json("agy:agy-one")["next_cursor"]
+        write(self.trace, {"type":"USER_INPUT","step_index":0,"content":"A<ADDITIONAL_METADATA>secret"},
+              {"type":"PLANNER_RESPONSE","content":"B"}, {"type":"USER_INPUT","step_index":4,"content":"C"})
+        rows = self.read_json("agy:agy-one","--since",cursor,"-n","2")
+        self.assertTrue(rows["has_more"])
+        self.assertEqual([m["text"] for m in rows["messages"]],["A","B"])
+        self.assertEqual(self.read_json("agy:agy-one","--turn","0")["messages"],rows["messages"])
+        self.assertEqual(self.read_json("agy:agy-one","--since",rows["next_cursor"])["messages"][0]["text"],"C")
+
+    def test_dsh_turn_incremental_and_compression(self):
+        write(self.z,{"type":"session","id":"d1"},drow("turn/start",turn=1),
+              drow("assistant/message",content="first"),drow("turn/end",turn=1),
+              drow("turn/start",turn=2),drow("assistant/message",content="second"))
+        a = self.read_json("dsh:d1","--turn","1")
+        self.assertEqual([m["text"] for m in a["messages"]],["first"])
+        result = self.read_json("dsh:d1","--since",a["next_cursor"])
+        self.assertEqual([m["text"] for m in result["messages"]],["second"])
+        if dsh.zstd:
+            Path(str(self.z)+".zstd").write_bytes(dsh.zstd.compress(self.z.read_bytes()))
+            self.z.unlink()
+            again = self.read_json("dsh:d1","--since",a["next_cursor"])
+            self.assertEqual(again["messages"], result["messages"])
+
     def test_watch_pipeline(self):
         import select
         import time

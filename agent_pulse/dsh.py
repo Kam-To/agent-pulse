@@ -34,6 +34,40 @@ def events(path):
             raise RuntimeError("读取 dsh 需要 Python 3.14+ 或 zstd 命令") from exc
 
 
+def visible(obj, turn):
+    kind = obj.get("type")
+    if kind not in ("user/message", "assistant/message"):
+        return None
+    data = obj.get("data") or {}
+    msg = data.get("message", data)
+    role = kind.split("/")[0]
+    if role == "user" and (msg.get("source") or {}).get("kind") != "user":
+        return None
+    body = text_blocks(msg.get("content")).strip()
+    tid = data.get("turn", turn)
+    if body:
+        return dict(message(role, body, obj.get("time")), turn_id=str(tid) if tid is not None else None)
+
+
+def transcript(s):
+    turn = None
+    seen_session = False
+    for pos, obj in enumerate(events(s.path)):
+        kind, data = obj.get("type"), obj.get("data") or {}
+        if kind == "session":
+            if str(obj.get("id")) != s.id:
+                raise ValueError("dsh 会话已变化")
+            seen_session = True
+        elif kind == "turn/start":
+            turn = data.get("turn", obj.get("seq"))
+        elif kind == "turn/end":
+            turn = None
+        elif seen_session:
+            msg = visible(obj, turn)
+            if msg:
+                yield "dsh", pos, msg
+
+
 def parse(path, limit=0):
     s = None
     messages = deque(maxlen=limit)
@@ -60,19 +94,14 @@ def parse(path, limit=0):
         elif kind == "session/title" and data.get("title"):
             s.title = data["title"]
         elif kind in ("user/message", "assistant/message"):
-            msg = data.get("message", data)
-            role = kind.split("/")[0]
-            if role == "user" and (msg.get("source") or {}).get("kind") != "user":
+            if not limit and (kind == "assistant/message" or s.title):
                 continue
-            if not limit and (role == "assistant" or s.title):
-                continue
-            body = text_blocks(msg.get("content")).strip()
-            if not body:
-                continue
-            if not s.title and role == "user":
-                s.title = body[:120]
-            if limit:
-                messages.append(message(role, body, obj.get("time")))
+            row = visible(obj, s.turn or None)
+            if row:
+                if not s.title and row["role"] == "user":
+                    s.title = row["text"][:120]
+                if limit:
+                    messages.append(row)
     if s is None:
         raise ValueError("missing session header")
     return s, list(messages)

@@ -8,7 +8,7 @@ import unicodedata
 from datetime import datetime
 from pathlib import Path
 
-from . import actions, agy, codex, daemon, dispatch, dsh, live, receipts, runtime
+from . import actions, agy, codex, daemon, dispatch, dsh, live, pages, receipts, runtime
 from .common import clean, iso, warn
 
 AGENTS = {"codex": codex, "agy": agy, "dsh": dsh}
@@ -37,6 +37,9 @@ def parser():
             q.add_argument("--workspace", "-w", help="工作区路径（含子目录）或目录名")
         if cmd == "read":
             q.add_argument("session", help="ID 或唯一前缀，可带 codex: / agy: / dsh:")
+            selector = q.add_mutually_exclusive_group()
+            selector.add_argument("--turn", help="只读指定完整轮次 ID 的消息")
+            selector.add_argument("--since", metavar="CURSOR", help="从上次 next_cursor 之后按时间顺序读取，start 从头开始")
         if cmd == "watch":
             q.add_argument("--session", "-s", help="只看一个已有会话")
             q.add_argument("--interval", type=float, default=3, help="轮询秒数，默认 3")
@@ -44,7 +47,7 @@ def parser():
             q.add_argument("--once", action="store_true", help="只输出一次快照并退出")
         else:
             q.add_argument("--limit", "-n", type=positive, default=10 if cmd == "read" else None,
-                           help="最近 N 条，list 默认全部，read 默认 10 条")
+                           help="最近 N 条（--since 取接下来 N 条），list 默认全部，read 默认 10 条")
     for cmd, help_text in [("create", "在指定工作区创建会话并运行首轮"),
                            ("send", "向空闲主会话发送一次消息并等待结果"),
                            ("resume", "唤醒原会话，默认继续上一轮工作"),
@@ -311,17 +314,22 @@ def main(argv=None):
                 display(rows, args.limit)
             return 1 if catalog.error else 0
         s = resolve(rows, spec)
-        messages = AGENTS[s.agent].read(s, args.limit)
+        page = pages.read(s, args.limit, turn=args.turn, since=args.since)
         if args.json:
-            emit(dict(**s.public(), messages=messages, has_messages=bool(messages)))
+            emit({**s.public(), **page})
         else:
-            print(f"{s.key}  {STATES[s.state]}  {clean(s.cwd)}")
-            if not messages:
-                print("会话存在，暂无可读的用户或助手消息。")
-            for msg in messages:
+            if args.turn is not None:
+                print(s.key, "轮次", clean(args.turn), STATES[page["turn_state"]], clean(s.cwd))
+            else:
+                print(f"{s.key}  {STATES[s.state]}  {clean(s.cwd)}")
+            if not page["messages"]:
+                print("暂无新消息。" if args.since else "会话存在，暂无可读的用户或助手消息。")
+            for msg in page["messages"]:
                 who = "你" if msg["role"] == "user" else "助手"
                 print(f"\n[{who} · {msg['timestamp'] or '-'}]")
                 print("\n".join(clean(line, strip=False) for line in msg["text"].splitlines()))
+            if args.since is not None:
+                print("next_cursor", page["next_cursor"], "还有更多" if page["has_more"] else "")
         return 0
     except KeyboardInterrupt:
         return 130

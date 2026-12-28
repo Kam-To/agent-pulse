@@ -1,4 +1,5 @@
 import json
+from collections import deque
 import re
 from urllib.parse import unquote, urlparse
 
@@ -49,17 +50,20 @@ def scan(children=False):
     return [s for s in sessions.values() if children or not s.child]
 
 
-def read(s, limit):
+def transcript(s):
     if not s.path:
-        return []
-    from collections import deque
-    messages = deque(maxlen=limit)
+        return
+    turn = None
     with s.path.open("rb") as stream:
-        for r in records(stream):
+        for pos, r in enumerate(records(stream)):
+            explicit = r.get("type") == "USER_INPUT" and r.get("source", "USER_EXPLICIT") == "USER_EXPLICIT"
+            if explicit:
+                step = r.get("step_index")
+                turn = str(step) if step is not None else None
             body = r.get("content")
             if not isinstance(body, str) or not body.strip():
                 continue
-            if r.get("type") == "USER_INPUT" and r.get("source", "USER_EXPLICIT") == "USER_EXPLICIT":
+            if explicit:
                 request = re.search(r"<USER_REQUEST>(.*?)</USER_REQUEST>", body, re.S)
                 body = request[1] if request else body.split("<ADDITIONAL_METADATA>")[0]
                 role = "user"
@@ -68,5 +72,8 @@ def read(s, limit):
             else:
                 continue
             if body.strip():
-                messages.append(message(role, body, r.get("created_at")))
-    return list(messages)
+                yield "agy", pos, dict(message(role, body, r.get("created_at")), turn_id=turn)
+
+
+def read(s, limit):
+    return list(deque((msg for _, _, msg in transcript(s)), maxlen=limit))

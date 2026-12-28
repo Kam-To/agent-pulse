@@ -65,6 +65,20 @@ agpulse watch --once --json
 - `watch` 每 3 秒取样，默认先建立基线，之后才输出变化。Ctrl+C 停止。`--initial` 先输出快照，`--once` 输出一次快照后退出。`--json` 输出每行一个 JSON 对象，无额外日志。警告输出到 stderr。重启不补发离线期间的历史事件。
 - 三个命令都支持 `--agent codex|agy|dsh`、`--json`、`--include-children` 和 `--files-only`。时间在 JSON 中是 UTC ISO 8601，终端列表和监控显示本地时间。输出含本机路径、标题或预览，阅读正文时可能含敏感信息，请勿直接转发。默认不导出工具调用、系统指令或模型思考字段。
 
+## 按轮次读取与增量续读
+
+```bash
+agpulse read codex:01234567 --turn "$TURN_ID" --json
+agpulse read codex:01234567 --since "$NEXT_CURSOR" -n 20 --json
+agpulse read codex:01234567 --since start -n 20 --json
+```
+
+- **精确读取**　用 Codex 或 dsh 回执中的完整 `turn_id` 指定轮次。`--turn` 只返回该轮最后 N 条可见消息，默认 10 条。没有可见消息时返回错误，不会用最新一轮代替。Codex 的进度消息可能标有 `phase: commentary`。agy 消息使用显式输入的本地 `step_index` 作为轮次标识，不能用会话时间戳代替。无法确定轮次的消息会返回空的 `turn_id`。
+- **区分状态**　使用 `--turn` 时，`turn_id`、`turn_state` 对应指定轮次。`latest_turn_id`、`state` 和 `delivery` 对应当前会话。历史状态缺少依据时返回 `unknown`。轮次已完成不代表测试通过。
+- **增量读取**　保存 JSON 中的 `next_cursor`，下次传入 `--since`，从上一页最后一条消息之后按先后顺序读取。普通读取从最近 N 条开始，`--since start` 从头回放。`--turn` 返回的游标可用于跟进该轮之后的全部会话消息。两个参数不能同时使用。
+- **分页**　当 `has_more` 为真时继续读取下一页。处理成功后再保存新游标。没有新消息时返回 `messages: []`，游标保持不变。重复使用旧游标会重读同一批消息。无需后台服务，工具不保存读位点。
+- **恢复**　游标绑定会话和可见消息。原记录消失或改变时会报错，需核对后重新选取起点。Codex 从 JSONL 定位或按 SQLite 历史位置查询。agy 和 dsh 可能扫描前面的记录以确定轮次边界。
+
 ## 创建、继续和停止
 
 ```bash
